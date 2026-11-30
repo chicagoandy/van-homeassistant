@@ -21,10 +21,16 @@
 #  * Timing: average ignition timing while working hard (engine load ≥ 60 %
 #    and over 30 mph). More advance under load = the engine is using the fuel's
 #    knock resistance.
-#  * Fill-up: the tank level jumps by 15 points or more (from at least 2 %,
-#    because the WiCAN sometimes reports a stray 0). The finished tank is
-#    written to `last_*` attributes and the `tanks` list (newest first, last
-#    12), then the sums restart.
+#  * Fill-up: the tank level reading is noisy (it swings 20-40 points with
+#    slosh while driving, and fills arrive in small steps while the WiCAN is
+#    awake at the pump), so it is compared with a slow average (`level_ref`,
+#    10 % per reading, stray readings under 2 % ignored). A fill-up is logged
+#    when the van is stopped (GPS under 2 mph) and the level is 15 points or
+#    more above that average. The finished tank goes to the `tanks` list
+#    (newest first, last 12), then the sums restart.
+#  * Corrections: fire event `van_tank_log_set` with any of started, fuel_g,
+#    miles, octane, ta_sum, ta_n, complete, tanks, level_ref, mpg to
+#    overwrite those values (e.g. to merge tanks after a false fill-up).
 #  * Grade is guessed from the octane ratio: ≥ 2 Premium, ≤ 0.5 Regular,
 #    otherwise Mixed. A tank under 30 miles is logged but flagged "short".
 #  * A fill-up only counts after 20 miles on the current tank (tank-level
@@ -40,8 +46,11 @@ template:
           - sensor.fuel_use_total_grams
           - sensor.victron_nmea_0183_gps_acm0_gps_distance_driven
       - trigger: state
-        id: refuel
+        id: level
         entity_id: sensor.wican_fuel_level
+      - trigger: event
+        id: set
+        event_type: van_tank_log_set
       # Start-up / reload: rewrite attributes unchanged so they always exist.
       - trigger: homeassistant
         id: init
@@ -53,19 +62,17 @@ template:
       - condition: or
         conditions:
           - condition: trigger
-            id: init
+            id:
+              - init
+              - set
           - condition: and
             conditions:
               - condition: trigger
-                id: refuel
+                id: level
               - condition: template
                 value_template: >
-                  {% set a = trigger.from_state.state if trigger.from_state else 'x' %}
                   {% set b = trigger.to_state.state if trigger.to_state else 'x' %}
-                  {% set m = state_attr('sensor.tank_log', 'miles') | float(0) %}
-                  {{ a | is_number and b | is_number
-                     and a | float >= 2 and b | float - a | float >= 15
-                     and m >= 20 }}
+                  {{ b | is_number and b | float >= 2 }}
           - condition: and
             conditions:
               - condition: trigger
@@ -84,7 +91,10 @@ template:
                      and trigger.to_state.state | is_number }}
     variables:
       is_data: "{{ trigger.id == 'data' }}"
-      is_refuel: "{{ trigger.id == 'refuel' }}"
+      is_set: "{{ trigger.id == 'set' }}"
+      ev: "{{ dict(trigger.event.data) if trigger.id == 'set' else {} }}"
+      lvl: >
+        {{ trigger.to_state.state | float(0) if trigger.id == 'level' else none }}
       delta: >
         {{ (trigger.to_state.state | float(0) - trigger.from_state.state | float(0))
            if is_data else 0 }}
@@ -98,6 +108,16 @@ template:
       a: >
         {% set e = states.sensor.tank_log %}
         {{ dict(e.attributes) if e is not none else {} }}
+      ref_old: "{{ a.get('level_ref', none) }}"
+      is_refuel: >
+        {{ lvl is not none and ref_old is not none
+           and states('sensor.nmea_0183_gps_acm0_victron_vehicle_speed') | float(0) < 2
+           and lvl >= ref_old | float + 15
+           and a.get('miles', 0) | float(0) >= 20 }}
+      level_ref: >
+        {% if lvl is none %}{{ ref_old }}
+        {% elif is_refuel or ref_old is none %}{{ lvl }}
+        {% else %}{{ (ref_old | float + 0.1 * (lvl - ref_old | float)) | round(2) }}{% endif %}
       fuel_g: "{{ a.get('fuel_g', 0) | float(0) + d_fuel }}"
       miles: "{{ a.get('miles', 0) | float(0) + d_miles }}"
       speed: "{{ states('sensor.nmea_0183_gps_acm0_victron_vehicle_speed') | float(0) }}"
@@ -140,25 +160,31 @@ template:
         icon: mdi:gas-station-outline
         # State: MPG of the last finished tank
         state: >
-          {% if is_refuel %}{{ finished.mpg }}
+          {% if 'mpg' in ev %}{{ ev.mpg }}
+          {% elif is_refuel %}{{ finished.mpg }}
           {% elif this is defined and this.state | is_number %}{{ this.state }}
           {% else %}{{ none }}{% endif %}
         attributes:
           # Current tank (in progress)
           started: >
-            {{ now().isoformat(timespec='minutes') if is_refuel
-               else a.get('started', now().isoformat(timespec='minutes')) }}
-          fuel_g: "{{ 0 if is_refuel else fuel_g | round(1) }}"
-          miles: "{{ 0 if is_refuel else miles | round(3) }}"
-          octane: "{{ none if is_refuel else octane }}"
-          ta_sum: "{{ 0 if is_refuel else ta_sum | round(1) }}"
-          ta_n: "{{ 0 if is_refuel else ta_n }}"
+            {% if 'started' in ev %}{{ ev.started }}
+            {% elif is_refuel %}{{ now().isoformat(timespec='minutes') }}
+            {% else %}{{ a.get('started', now().isoformat(timespec='minutes')) }}{% endif %}
+          fuel_g: "{{ ev.fuel_g if 'fuel_g' in ev else 0 if is_refuel else fuel_g | round(1) }}"
+          miles: "{{ ev.miles if 'miles' in ev else 0 if is_refuel else miles | round(3) }}"
+          octane: "{{ ev.octane if 'octane' in ev else none if is_refuel else octane }}"
+          ta_sum: "{{ ev.ta_sum if 'ta_sum' in ev else 0 if is_refuel else ta_sum | round(1) }}"
+          ta_n: "{{ ev.ta_n if 'ta_n' in ev else 0 if is_refuel else ta_n }}"
+          # Slow average of the tank level, for fill-up detection
+          level_ref: "{{ ev.level_ref if 'level_ref' in ev else level_ref }}"
           # False until the first fill-up after install (that tank starts mid-way)
-          complete: "{{ true if is_refuel else a.get('complete', false) }}"
+          complete: "{{ ev.complete if 'complete' in ev else true if is_refuel else a.get('complete', false) }}"
           # Finished tanks, newest first
           tanks: >
             {% set t = a.get('tanks', []) %}
-            {{ ([finished] + t)[:12] if is_refuel else t }}
+            {% if 'tanks' in ev %}{{ ev.tanks }}
+            {% elif is_refuel %}{{ ([finished] + t)[:12] }}
+            {% else %}{{ t }}{% endif %}
 
   - sensor:
       - name: Current Tank MPG
