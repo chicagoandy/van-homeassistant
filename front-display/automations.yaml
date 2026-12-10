@@ -1,0 +1,100 @@
+# Front display brightness automations (UI-created; copied from the van's HA).
+# To recreate: Settings > Automations > Create > Edit in YAML, and paste one entry
+# (without the leading "- "). Needs input_number.front_display_brightness (0-100),
+# binary_sensor.front_display_online (Ping), sensor.wican_low_beams,
+# binary_sensor.wican_obd_status and shell_command.van_display_brightness.
+
+- id: '1795310733270'
+  alias: Front display brightness by sun
+  description: >-
+    Sets the front display brightness slider from the sun's height: 100% at 6° or more above the horizon,
+    fading to 20% at sunset (and back up after sunrise). While the van's low beams are on (WiCAN, engine
+    running) it holds 20%, so tunnels, garages and storms dim the screen too; when they go off it returns
+    to the sun level. Also resets the slider when the display comes online or HA starts. 'Front display
+    brightness apply' sends the slider value to the screen.
+  mode: queued
+  max: 5
+  triggers:
+  - attribute: elevation
+    entity_id: sun.sun
+    id: sun
+    trigger: state
+  - entity_id: binary_sensor.front_display_online
+    id: display_on
+    to: 'on'
+    trigger: state
+  - event: start
+    id: start
+    trigger: homeassistant
+  - trigger: state
+    entity_id: sensor.wican_low_beams
+    to:
+    - 'on'
+    - 'off'
+    id: beams
+  - trigger: state
+    entity_id: binary_sensor.wican_obd_status
+    to: 'off'
+    id: beams
+  conditions: []
+  actions:
+  - variables:
+      level: >-
+        {% if is_state('sensor.wican_low_beams', 'on') and is_state('binary_sensor.wican_obd_status',
+        'on') %}20{% else %}{% set e = state_attr('sun.sun', 'elevation') | float(0) %}{% set v = [20,
+        [100, 20 + e * 80 / 6] | min] | max %}{{ ((v / 5) | round(0) * 5) | int }}{% endif %}
+  - choose:
+    - conditions:
+      - condition: trigger
+        id: sun
+      - above: -2
+        attribute: elevation
+        below: 8
+        condition: numeric_state
+        entity_id: sun.sun
+      sequence:
+      - action: input_number.set_value
+        data:
+          value: '{{ level }}'
+        target:
+          entity_id: input_number.front_display_brightness
+    - conditions:
+      - condition: trigger
+        id:
+        - display_on
+        - start
+        - beams
+      sequence:
+      - action: input_number.set_value
+        data:
+          value: '{{ level }}'
+        target:
+          entity_id: input_number.front_display_brightness
+
+- id: '1795372679212'
+  alias: Front display brightness apply
+  description: >-
+    Sends the front display brightness slider value to the Pi screen when the slider changes, when the
+    Pi comes back online, and when HA starts.
+  mode: restart
+  triggers:
+  - entity_id: input_number.front_display_brightness
+    for:
+      seconds: 1
+    trigger: state
+  - entity_id: binary_sensor.front_display_online
+    for:
+      seconds: 5
+    to: 'on'
+    trigger: state
+  - event: start
+    trigger: homeassistant
+  conditions:
+  - condition: state
+    entity_id: binary_sensor.front_display_online
+    state: 'on'
+  actions:
+  - action: shell_command.van_display_brightness
+    continue_on_error: true
+    data:
+      level: '{{ states(''input_number.front_display_brightness'') | int(100) }}'
