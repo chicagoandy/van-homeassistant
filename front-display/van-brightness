@@ -1,0 +1,5 @@
+#!/bin/bash
+# Usage: van-brightness <0-100>
+set -e
+[[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le 100 ] || { echo "Usage: van-brightness <0-100>" >&2; exit 1; }
+exec python3 /home/chicagoandy/HID_brightness_fixed.py "$1"
