@@ -6,6 +6,7 @@ Home Assistant packages for the van (HAOS 2026.11, WiCAN OBD + Victron GX GPS).
 |---|---|
 | `packages/van_mpg.yaml` | Engine-live detection, GPS speed, distance and odometer, fuel totals, and 10 min / 2 h / 12 h average MPG measured in **engine time** |
 | `packages/van_fuel_stop.yaml` | `rest_command.fuel_station_nearby`: asks OpenStreetMap (Overpass) whether a fuel station is within 75 m of the GPS position; used to keep the front display on longer at fuel stops |
+| `front-display/HID_brightness_fixed.py` | Runs on the front display Pi: sets the Waveshare 11.9" USB display's brightness (0–100) over USB HID, then hands the interface back to the touch driver so touch keeps working. Needs `pyusb` and root. Home Assistant calls it through `shell_command.van_display_brightness` from the **Front display brightness apply** automation |
 
 ## Install
 
