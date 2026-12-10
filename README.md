@@ -22,6 +22,73 @@ Copy `packages/van_mpg.yaml` to `/config/packages/van_mpg/van_mpg.yaml` (or clon
 anywhere under `/config/packages/`; only `.yaml` files are loaded). Then
 **Settings → System → Restart**, because the `integration` platform sensors need a restart, not a reload.
 
+## Front display brightness
+
+The front display is a Raspberry Pi driving a Waveshare 11.9" USB touchscreen. Its backlight is
+set over USB HID, so Home Assistant runs a script on the Pi over SSH.
+
+### How it fits together
+
+1. **Front display brightness by sun** (automation) sets `input_number.front_display_brightness`:
+   100% when the sun is 6° or more above the horizon, fading to 20% at sunset (5% steps). While the
+   low beams are on (`sensor.wican_low_beams`, engine running) it holds 20%, so tunnels, garages and
+   storms dim the screen too.
+2. **Front display brightness apply** (automation) sends the slider value to the Pi when it
+   changes (after 1 s), when the Pi comes back online, and when HA starts. It calls
+   `shell_command.van_display_brightness` with `level`.
+3. The shell command SSHes to the Pi and runs `sudo /usr/local/bin/van-brightness <level>`.
+4. `van-brightness` checks the level is a whole number from 0 to 100 and runs
+   `HID_brightness_fixed.py`, which detaches the touch driver, sends Waveshare's brightness
+   command, and reattaches the touch driver so touch keeps working.
+
+### On the Pi
+
+```bash
+sudo apt install python3-usb
+cp HID_brightness_fixed.py /home/chicagoandy/
+sudo install -m 755 van-brightness /usr/local/bin/van-brightness
+```
+
+The script needs root (it detaches a kernel driver), so let the SSH user run the wrapper with
+`sudo` without a password. Add with `sudo visudo -f /etc/sudoers.d/van-brightness`:
+
+```
+chicagoandy ALL=(root) NOPASSWD: /usr/local/bin/van-brightness
+```
+
+Test it on the Pi: `sudo van-brightness 50`.
+
+### In Home Assistant
+
+Create an SSH key HA can use, and trust the Pi's host key (from the HA terminal):
+
+```bash
+mkdir -p /config/.ssh
+ssh-keygen -t ed25519 -N "" -f /config/.ssh/van_display
+ssh-copy-id -i /config/.ssh/van_display.pub chicagoandy@192.168.50.67
+ssh-keyscan 192.168.50.67 >> /config/.ssh/known_hosts
+```
+
+Then in `configuration.yaml`:
+
+```yaml
+shell_command:
+  van_display_brightness: >-
+    ssh -i /config/.ssh/van_display
+    -o UserKnownHostsFile=/config/.ssh/known_hosts
+    -o BatchMode=yes
+    -o ConnectTimeout=5
+    chicagoandy@192.168.50.67
+    'sudo /usr/local/bin/van-brightness {{ level | int }}'
+```
+
+`BatchMode=yes` makes SSH fail instead of waiting for a password prompt, and `ConnectTimeout=5`
+keeps a sleeping or unplugged Pi from holding up the automation. Restart HA after adding a
+`shell_command`.
+
+Test it from **Developer Tools → Actions**: `shell_command.van_display_brightness` with data
+`level: 50`.
+
 ## How the MPG averages work
 
 1. **Engine live**: `binary_sensor.wican_engine_live` is on only while RPM > 300 **and** the WiCAN
